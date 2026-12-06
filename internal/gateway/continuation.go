@@ -592,6 +592,17 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 			switch {
 			case saysSomething(ev):
 				said = true
+				// the reply is this try's: what it counted before it spoke
+				// goes to the client now, before what it counts from here on,
+				// as the upstream said it. Held to the end of the reply, a
+				// count was the client's stream's last word (Usage.add keeps
+				// each field's last non-zero), so a Chat stream counting its
+				// prompt whole on its first chunk and naming the cache on its
+				// last told the prompt and the cache again (jeikl, #9214)
+				for _, k := range kept {
+					enc.event(k)
+				}
+				kept = nil
 			case ev.Kind == KStop, ev.Kind == KUsage:
 				kept = append(kept, ev)
 				return

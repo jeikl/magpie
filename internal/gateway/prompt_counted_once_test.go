@@ -35,6 +35,12 @@ var promptStreams = []struct {
 		`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":2006,"completion_tokens":0,"total_tokens":2006}}`,
 		`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":300,"total_tokens":300,"prompt_tokens_details":{"cached_tokens":1920}}}`,
 	}},
+	{"counted on the first chunk, before anything is said", []string{
+		`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":2006,"completion_tokens":0,"total_tokens":2006,"prompt_tokens_details":{"cached_tokens":0}}}`,
+		`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{"content":"ok"}}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_tokens_details":{"cached_tokens":0}}}`,
+		`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2006,"completion_tokens":300,"total_tokens":2306,"prompt_tokens_details":{"cached_tokens":0}}}`,
+		`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[],"usage":{"prompt_tokens":2006,"completion_tokens":300,"total_tokens":2306,"prompt_tokens_details":{"cached_tokens":1920}}}`,
+	}},
 }
 
 // chatStreamer answers every request with chunks, as a stream.
@@ -148,5 +154,59 @@ func TestGeminiStreamPromptCountedOnce(t *testing.T) {
 		"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ing.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":10}}\n\n"))
 	if u := s.usage(); u.Input != 60 || u.CacheRead != 40 || u.Output != 10 {
 		t.Errorf("sniffed in %d, cache read %d, out %d; want 60, 40, 10", u.Input, u.CacheRead, u.Output)
+	}
+}
+
+// The count a stream gives before it says anything is held until it speaks
+// (an empty reply is asked again, #667), not dropped. KStart carries the
+// prompt alone, so it is the held event that tells an output counted while
+// the reply only thought: a stream that counts nothing after that still
+// tells it. Green before the fix too.
+func TestChatStreamCountedBeforeItSpeaksIsTold(t *testing.T) {
+	for _, stream := range []string{"true", "false"} {
+		t.Run("stream="+stream, func(t *testing.T) {
+			fresh(t)
+			up := chatStreamer(t, []string{
+				`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":2006,"completion_tokens":0,"total_tokens":2006}}`,
+				`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}],"usage":{"prompt_tokens":2006,"completion_tokens":300,"total_tokens":2306}}`,
+				`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{"content":"ok"}}]}`,
+				`{"id":"c1","object":"chat.completion.chunk","model":"m1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			})
+			if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"}, Chat: up.URL + "/v1"}); err != nil {
+				t.Fatal(err)
+			}
+			code, reply := post(t, "/v1/responses", `{"model":"fake/m1","input":"hi","stream":`+stream+`}`)
+			if code != 200 {
+				t.Fatalf("%d %s", code, reply)
+			}
+			var told struct {
+				Input  int `json:"input_tokens"`
+				Output int `json:"output_tokens"`
+				Total  int `json:"total_tokens"`
+			}
+			found := false
+			if stream == "true" {
+				for _, ev := range events(reply) {
+					if ev["type"] == "response.completed" {
+						b, _ := json.Marshal(ev["response"].(map[string]any)["usage"])
+						found = json.Unmarshal(b, &told) == nil
+					}
+				}
+			} else {
+				var whole struct {
+					Usage json.RawMessage `json:"usage"`
+				}
+				found = json.Unmarshal([]byte(reply), &whole) == nil && json.Unmarshal(whole.Usage, &told) == nil
+			}
+			if !found {
+				t.Fatalf("no usage in %s", reply)
+			}
+			if told.Input != 2006 || told.Output != 300 || told.Total != 2306 {
+				t.Errorf("input_tokens %d, output_tokens %d, total_tokens %d; want 2006, 300, 2306", told.Input, told.Output, told.Total)
+			}
+			if r := lastUsage(t); r.Input != 2006 || r.Output != 300 {
+				t.Errorf("recorded in %d, out %d; want 2006, 300", r.Input, r.Output)
+			}
+		})
 	}
 }
