@@ -599,6 +599,11 @@ type Usage struct {
 	// began (after): its prompt counts are the reply's from now on, a
 	// zero too, as what the earlier one counted is the reply's Deferred
 	restart bool
+	// promptInputSnapshot: Input came from promptCount.fit after the stream
+	// named a whole prompt, which computed it from that prompt and its cache
+	// counts. An explicit zero is then a real uncached count, not a missing
+	// field.
+	promptInputSnapshot bool
 
 	Reasoning int `json:"reasoning"`
 	// Served: the model the vendor's reply says answered, when it named
@@ -746,6 +751,7 @@ func (p *promptCount) fit(u Usage, prompt int) Usage {
 	}
 	u.Input = max(p.prompt-p.read-p.write, 0)
 	u.CacheRead, u.CacheWrite = p.read, p.write
+	u.promptInputSnapshot = p.prompt > 0
 	return u
 }
 
@@ -753,7 +759,9 @@ func (u *Usage) add(v Usage) {
 	if v.restart {
 		u.Input, u.CacheRead, u.CacheWrite, u.CacheWrite1h = v.Input, v.CacheRead, v.CacheWrite, v.CacheWrite1h
 	}
-	if v.Input > 0 {
+	if v.promptInputSnapshot {
+		u.Input = v.Input
+	} else if v.Input > 0 {
 		u.Input = v.Input
 	}
 	if v.Output > 0 {
